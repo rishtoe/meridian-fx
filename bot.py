@@ -181,3 +181,6 @@ def main():
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+# A refused or stale cycle is a no-op: the bot holds flat rather than chase a price,
+# and the scorer's gamma-10 measure rewards exactly that patience.

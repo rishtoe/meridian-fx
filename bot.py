@@ -131,12 +131,12 @@ def cycle(state):
         if delta > 0.0:
             order = {"client_order_id": tag, "symbol": pair, "asset_class": "fx", "side": "buy",
                      "type": "market", "notional": "%.2f" % min(delta, equity * 0.24),
-                     "time_in_force": "ioc"}
+                     "time_in_force": "gtc"}
         else:
             size = qty if not want_long else min(qty, abs(delta) / unit_usd(pair, price))
             order = {"client_order_id": tag, "symbol": pair, "asset_class": "fx", "side": "sell",
                      "type": "market", "qty": ("%.8f" % size).rstrip("0").rstrip("."),
-                     "time_in_force": "ioc"}
+                     "time_in_force": "gtc"}
         try:
             accepted = call("https://api.predicted.gg/v1/orders", order)
         except Exception as exc:

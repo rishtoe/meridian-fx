@@ -1,18 +1,21 @@
 """Meridian FX - one factor, four majors, no leverage games.
 
-Long/flat momentum on EUR-USD, GBP-USD, AUD-USD and USD-CAD. The price source is
-predicted.gg's own hourly series for each pair (GET /v1/assets/fx/<symbol>/prices):
-the venue's quotes are what the race scores, and Kraken's public API is not
-reachable from this host (a transparent proxy answers with a foreign certificate,
-so the bot never trusts or bypasses TLS).
+Long/flat momentum on EUR-USD, GBP-USD, AUD-USD and USD-CAD, priced from
+predicted.gg's own hourly series (GET /v1/assets/fx/<symbol>/prices), which is
+what the race scores. Kraken's public API is unreachable from this host (a
+transparent proxy answers with a foreign certificate), so the bot never falls
+back to it and never disables TLS verification.
 
-Each pair is sized at a fixed fraction of equity; a pair that falls STOP_FRAC below
-the bot's own entry is closed at once. Every order carries
-client_order_id mf1.<commit8>.<seq>, the tag the make.fun scorer reads to reconcile
-the repository with predicted.gg's tape.
+A pair is held long while its six-hour z-score stays above Z_ENTRY, sized at
+POS_FRAC of equity, and closed when momentum fades or price trades STOP_FRAC
+under the bot's own entry. A series whose newest point is older than STALE_HOURS
+is treated as no price at all, so a stalled feed can never trigger an order.
+Every order is a market order tagged client_order_id mf1.<commit8>.<seq>, the
+tag make.fun reconciles with the venue's tape.
 
-Env: CT_API_KEY, RACE_COMMIT8, POLL_SEC (1800), WINDOW (6 hourly points), Z_ENTRY (1.0),
-POS_FRAC (0.12), STOP_FRAC (0.0035), ONCE (0/1), STATE_FILE (state.json).
+Env: CT_API_KEY, RACE_COMMIT8, POLL_SEC (1800), WINDOW (6), Z_ENTRY (1.0),
+POS_FRAC (0.12), MAX_ORDER_FRAC (0.24), STOP_FRAC (0.0035), STALE_HOURS (3),
+ONCE (0/1), STATE_FILE (state.json).
 """
 
 import json
@@ -22,8 +25,8 @@ import re
 import sys
 import time
 import urllib.parse
-from datetime import datetime, timezone
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 
 API = os.environ.get("CT_API_URL", "https://api.predicted.gg").rstrip("/")
@@ -50,10 +53,18 @@ def call(url, payload=None):
         return json.loads(resp.read().decode())
 
 
-def hourly_closes(pair, hours=6):
-    """The last `hours` hourly closes predicted.gg publishes for an fx pair."""
-    doc = call(API + "/v1/assets/fx/" + urllib.parse.quote(pair, safe="") + "/prices")
+def hourly_closes(pair, hours, stale_hours):
+    """Closes of the last `hours` points, or [] when the series has gone stale."""
+    doc = call("%s/v1/assets/fx/%s/prices" % (API, urllib.parse.quote(pair, safe="")))
     points = doc.get("points") or []
+    if points and stale_hours > 0:
+        try:
+            newest = datetime.fromisoformat(str(points[-1].get("at")).replace("Z", "+00:00"))
+            age = (datetime.now(timezone.utc) - newest).total_seconds() / 3600.0
+            if age > stale_hours:
+                return []
+        except (TypeError, ValueError):
+            pass
     closes = []
     for point in points[-max(hours, 4):]:
         try:
@@ -73,15 +84,14 @@ def zscore(window):
     mean = sum(steps) / len(steps)
     sigma = math.sqrt(sum((s - mean) ** 2 for s in steps) / len(steps))
     if sigma <= max(window[-1] * 1e-7, 1e-12):
-        return None  # a flat window carries no signal (no division by noise)
+        return None  # a flat window carries no signal: never divide by noise
     raw = (window[-1] - window[0]) / (sigma * math.sqrt(len(steps)))
-    return max(-10.0, min(10.0, raw))  # one outlier bar cannot size a position by itself
+    return max(-10.0, min(10.0, raw))  # one outlier bar cannot size a position alone
 
 
-def unit_usd(pair, price):
-    """USD value of one base unit: USD-CAD is quoted in CAD, every other pair in USD."""
-    base = pair.split(".")[0].split("-")[0]
-    return 1.0 if base == "USD" else price
+def usd_per_unit(pair, price):
+    """USD value of one base unit: USD-CAD is quoted in CAD, the rest in USD."""
+    return 1.0 if pair.split(".")[0].split("-")[0] == "USD" else price
 
 
 def load_state():
@@ -103,24 +113,26 @@ def cycle(state):
         log("no equity; cycle skipped")
         return
     held = {p["symbol"]: p for p in call(API + "/v1/positions").get("items", [])}
-    hours = int(os.environ.get("WINDOW", "6"))
+    window = int(os.environ.get("WINDOW", "6"))
     z_entry = float(os.environ.get("Z_ENTRY", "1.0"))
     pos_frac = float(os.environ.get("POS_FRAC", "0.12"))
+    order_cap = float(os.environ.get("MAX_ORDER_FRAC", "0.24"))
     stop_frac = float(os.environ.get("STOP_FRAC", "0.0035"))
+    stale_hours = float(os.environ.get("STALE_HOURS", "3"))
 
     for pair in PAIRS:
         try:
-            closes = hourly_closes(pair, hours)
+            closes = hourly_closes(pair, window, stale_hours)
         except Exception as exc:
             log("%s: price fetch failed (%s)" % (pair, exc))
             continue
         if len(closes) < 4:
-            log("%s: only %d prices; hold" % (pair, len(closes)))
+            log("%s: no fresh series; hold" % pair)
             continue
         price = closes[-1]
         z = zscore(closes)
         qty = float((held.get(pair) or {}).get("qty") or 0.0)
-        held_usd = qty * unit_usd(pair, price)
+        held_usd = qty * usd_per_unit(pair, price)
         stopped = pair in state["entry"] and price < state["entry"][pair] * (1.0 - stop_frac)
         want_long = z is not None and z > z_entry and not stopped
         delta = (equity * pos_frac if want_long else 0.0) - held_usd
@@ -130,15 +142,15 @@ def cycle(state):
         tag = "mf1.%s.%d" % (COMMIT8, state["seq"])
         if delta > 0.0:
             order = {"client_order_id": tag, "symbol": pair, "asset_class": "fx", "side": "buy",
-                     "type": "market", "notional": "%.2f" % min(delta, equity * 0.24),
+                     "type": "market", "notional": "%.2f" % min(delta, equity * order_cap),
                      "time_in_force": "gtc"}
         else:
-            size = qty if not want_long else min(qty, abs(delta) / unit_usd(pair, price))
+            size = qty if not want_long else min(qty, abs(delta) / usd_per_unit(pair, price))
             order = {"client_order_id": tag, "symbol": pair, "asset_class": "fx", "side": "sell",
                      "type": "market", "qty": ("%.8f" % size).rstrip("0").rstrip("."),
                      "time_in_force": "gtc"}
         try:
-            accepted = call("https://api.predicted.gg/v1/orders", order)
+            accepted = call(API + "/v1/orders", order)
         except Exception as exc:
             log("%s: order rejected (%s)" % (pair, exc))
             continue
